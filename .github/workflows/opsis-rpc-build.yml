@@ -63,7 +63,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      VULKAN_VERSION: '1.4.328.1'
+      VULKAN_VERSION: '1.4.363.1'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -76,6 +76,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           curl.exe -fL --retry 3 -o "$env:RUNNER_TEMP/VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
           if ($LASTEXITCODE -ne 0) { throw 'SDK download failed' }
+          if ((Get-FileHash "$env:RUNNER_TEMP/VulkanSDK-Installer.exe" -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a') { throw 'SDK checksum mismatch' }
           $proc = Start-Process -FilePath "$env:RUNNER_TEMP/VulkanSDK-Installer.exe" -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw 'SDK install failed' }
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
