@@ -1,0 +1,112 @@
+name: Opsis H3 matched Vulkan RPC binaries
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/opsis-rpc-build.yml'
+permissions:
+  contents: read
+jobs:
+  linux-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: leejet/stable-diffusion.cpp
+          ref: 1f843098c1f25f432846aa7e4fc11011b53ff51c
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10.15.1
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libvulkan-dev glslc spirv-headers libssl-dev
+      - name: Build pinned client
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1f843098c1f25f432846aa7e4fc11011b53ff51c
+          test "$(git -C ggml rev-parse HEAD)" = 5db9ef67837ac4595b7d1470ef8070bf6c69b0f3
+          test "$(cat ggml/scripts/sync-llama.last)" = 5676dfbe01e7ebe0387913680eee0ed39bf4a363
+          cmake -S . -B build -DSD_RPC=ON -DSD_VULKAN=ON \
+            -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_RPC_RDMA=OFF -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+            -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
+          cmake --build build --config Release --parallel 2 --target sd-cli
+          test -x build/bin/sd-cli
+          test -f build/bin/libggml-rpc.so
+          test -f build/bin/libggml-vulkan.so
+          mkdir -p package
+          cp -a build/bin/. package/
+          cp LICENSE package/stable-diffusion.cpp.txt
+          cp ggml/LICENSE package/ggml.txt
+          printf '%s\n' 'SDCPP=1f843098c1f25f432846aa7e4fc11011b53ff51c' 'GGML=5db9ef67837ac4595b7d1470ef8070bf6c69b0f3' 'LLAMA=5676dfbe01e7ebe0387913680eee0ed39bf4a363' > package/BUILD.txt
+          (cd package && ./sd-cli --version && ./sd-cli --help > cli-help.txt && grep -q -- '--rpc-servers' cli-help.txt && grep -q -- '--split-mode' cli-help.txt && ./sd-cli --list-devices > devices.txt 2>&1 && grep -qi 'loaded RPC backend' devices.txt)
+          tar -C package -czf opsis-sdcpp-rpc-linux.tar.gz .
+          sha256sum opsis-sdcpp-rpc-linux.tar.gz > opsis-sdcpp-rpc-linux.tar.gz.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: opsis-rpc-linux
+          path: |
+            opsis-sdcpp-rpc-linux.tar.gz
+            opsis-sdcpp-rpc-linux.tar.gz.sha256
+          if-no-files-found: error
+  windows-worker:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VULKAN_VERSION: '1.4.328.1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 5676dfbe01e7ebe0387913680eee0ed39bf4a363
+          persist-credentials: false
+      - name: Install Vulkan SDK on CI runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fL --retry 3 -o "$env:RUNNER_TEMP/VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'SDK download failed' }
+          $proc = Start-Process -FilePath "$env:RUNNER_TEMP/VulkanSDK-Installer.exe" -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw 'SDK install failed' }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\bin"
+      - name: Build matched RPC worker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne '5676dfbe01e7ebe0387913680eee0ed39bf4a363') { throw 'Unexpected revision' }
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 `
+            -DGGML_RPC=ON -DGGML_VULKAN=ON -DGGML_NATIVE=OFF `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_BUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF `
+            -DLLAMA_CURL=OFF -DCMAKE_C_FLAGS=-DGGML_MAX_NAME=160 `
+            -DCMAKE_CXX_FLAGS=-DGGML_MAX_NAME=160
+          if ($LASTEXITCODE -ne 0) { throw 'CMake failed' }
+          cmake --build build --config Release --target rpc-server --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $exe = Get-ChildItem build -Filter rpc-server.exe -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'rpc-server.exe missing' }
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item $exe.FullName package/
+          Get-ChildItem $exe.DirectoryName -Filter '*.dll' | Copy-Item -Destination package/
+          Copy-Item LICENSE package/llama.cpp.txt
+          Set-Content package/BUILD.txt 'LLAMA=5676dfbe01e7ebe0387913680eee0ed39bf4a363','GGML_MAX_NAME=160','GGML_RPC=ON','GGML_VULKAN=ON'
+          Compress-Archive -Path package/* -DestinationPath opsis-rpc-windows.zip
+          $hash = (Get-FileHash opsis-rpc-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content opsis-rpc-windows.zip.sha256 "$hash  opsis-rpc-windows.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: opsis-rpc-windows
+          path: |
+            opsis-rpc-windows.zip
+            opsis-rpc-windows.zip.sha256
+          if-no-files-found: error
